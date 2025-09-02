@@ -1,0 +1,362 @@
+---
+# 1. CompositeResourceDefinition (XRD) - Defines the schema for our composite resource
+apiVersion: apiextensions.crossplane.io/v1
+kind: CompositeResourceDefinition
+metadata:
+  name: xdataplatforms.platform.example.com
+spec:
+  group: platform.example.com
+  names:
+    kind: XDataPlatform
+    plural: xdataplatforms
+  claimNames:
+    kind: DataPlatform
+    plural: dataplatforms
+  versions:
+  - name: v1alpha1
+    served: true
+    referenceable: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            properties:
+              parameters:
+                type: object
+                properties:
+                  region:
+                    type: string
+                    description: GCP region for resources
+                    default: "us-central1"
+                  projectId:
+                    type: string
+                    description: GCP Project ID
+                  environment:
+                    type: string
+                    description: Environment (dev, staging, prod)
+                    enum: ["dev", "staging", "prod"]
+                    default: "dev"
+                  bigquery:
+                    type: object
+                    properties:
+                      datasetId:
+                        type: string
+                        description: BigQuery dataset ID
+                      location:
+                        type: string
+                        description: BigQuery dataset location
+                        default: "US"
+                      defaultTableExpiration:
+                        type: integer
+                        description: Default table expiration in milliseconds
+                        default: 3600000
+                      description:
+                        type: string
+                        description: Dataset description
+                    required:
+                    - datasetId
+                  cloudTasks:
+                    type: object
+                    properties:
+                      queueName:
+                        type: string
+                        description: Cloud Tasks queue name
+                      maxDispatchesPerSecond:
+                        type: number
+                        description: Maximum dispatch rate
+                        default: 100
+                      maxConcurrentDispatches:
+                        type: integer
+                        description: Maximum concurrent dispatches
+                        default: 1000
+                      maxRetryAttempts:
+                        type: integer
+                        description: Maximum retry attempts
+                        default: 3
+                    required:
+                    - queueName
+                  serviceAccount:
+                    type: object
+                    properties:
+                      accountId:
+                        type: string
+                        description: Service account ID
+                      displayName:
+                        type: string
+                        description: Service account display name
+                      roles:
+                        type: array
+                        description: IAM roles to assign
+                        items:
+                          type: string
+                        default:
+                        - "roles/bigquery.dataEditor"
+                        - "roles/cloudtasks.enqueuer"
+                    required:
+                    - accountId
+                required:
+                - projectId
+                - bigquery
+                - cloudTasks
+                - serviceAccount
+            required:
+            - parameters
+          status:
+            type: object
+            properties:
+              conditions:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    type:
+                      type: string
+                    status:
+                      type: string
+                    reason:
+                      type: string
+                    lastTransitionTime:
+                      type: string
+              bigqueryDatasetId:
+                type: string
+                description: Created BigQuery dataset ID
+              cloudTasksQueueName:
+                type: string
+                description: Created Cloud Tasks queue name
+              serviceAccountEmail:
+                type: string
+                description: Created service account email
+
+---
+# 2. Composition - Defines how to compose the resources
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: xdataplatforms.gcp.platform.example.com
+  labels:
+    provider: gcp
+    purpose: data-platform
+spec:
+  compositeTypeRef:
+    apiVersion: platform.example.com/v1alpha1
+    kind: XDataPlatform
+  
+  writeConnectionSecretsToNamespace: crossplane-system
+  
+  patchSets:
+  - name: common-fields
+    patches:
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.projectId
+      toFieldPath: spec.forProvider.project
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.region
+      toFieldPath: spec.forProvider.location
+      policy:
+        fromFieldPath: Optional
+  
+  resources:
+  # BigQuery Dataset Resource
+  - name: bigquery-dataset
+    base:
+      apiVersion: bigquery.gcp.upbound.io/v1beta1
+      kind: Dataset
+      spec:
+        forProvider:
+          deleteContentsOnDestroy: false
+          access:
+          - role: OWNER
+            userByEmail: crossplane@example.com
+    patches:
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.projectId
+      toFieldPath: spec.forProvider.project
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.bigquery.datasetId
+      toFieldPath: metadata.name
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.bigquery.datasetId
+      toFieldPath: spec.forProvider.datasetId
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.bigquery.location
+      toFieldPath: spec.forProvider.location
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.bigquery.defaultTableExpiration
+      toFieldPath: spec.forProvider.defaultTableExpirationMs
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.bigquery.description
+      toFieldPath: spec.forProvider.description
+    - type: CombineFromComposite
+      combine:
+        variables:
+        - fromFieldPath: spec.parameters.environment
+        - fromFieldPath: spec.parameters.bigquery.datasetId
+        strategy: string
+        string:
+          fmt: "%s_%s"
+      toFieldPath: spec.forProvider.friendlyName
+    - type: ToCompositeFieldPath
+      fromFieldPath: status.atProvider.datasetId
+      toFieldPath: status.bigqueryDatasetId
+    
+  # Cloud Tasks Queue Resource
+  - name: cloud-tasks-queue
+    base:
+      apiVersion: cloudtasks.gcp.upbound.io/v1beta1
+      kind: Queue
+      spec:
+        forProvider:
+          retryConfig:
+            maxAttempts: 3
+            maxBackoff: 3600s
+            minBackoff: 1s
+            maxDoublings: 16
+          rateLimits:
+            maxConcurrentDispatches: 1000
+            maxDispatchesPerSecond: 100
+    patches:
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.projectId
+      toFieldPath: spec.forProvider.project
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.region
+      toFieldPath: spec.forProvider.location
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.cloudTasks.queueName
+      toFieldPath: metadata.name
+    - type: CombineFromComposite
+      combine:
+        variables:
+        - fromFieldPath: spec.parameters.environment
+        - fromFieldPath: spec.parameters.cloudTasks.queueName
+        strategy: string
+        string:
+          fmt: "%s-%s"
+      toFieldPath: spec.forProvider.name
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.cloudTasks.maxDispatchesPerSecond
+      toFieldPath: spec.forProvider.rateLimits[0].maxDispatchesPerSecond
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.cloudTasks.maxConcurrentDispatches
+      toFieldPath: spec.forProvider.rateLimits[0].maxConcurrentDispatches
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.cloudTasks.maxRetryAttempts
+      toFieldPath: spec.forProvider.retryConfig[0].maxAttempts
+    - type: ToCompositeFieldPath
+      fromFieldPath: status.atProvider.name
+      toFieldPath: status.cloudTasksQueueName
+  
+  # Service Account Resource
+  - name: service-account
+    base:
+      apiVersion: cloudplatform.gcp.upbound.io/v1beta1
+      kind: ServiceAccount
+      spec:
+        forProvider:
+          description: "Managed by Crossplane"
+    patches:
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.projectId
+      toFieldPath: spec.forProvider.project
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.serviceAccount.accountId
+      toFieldPath: spec.forProvider.accountId
+    - type: CombineFromComposite
+      combine:
+        variables:
+        - fromFieldPath: spec.parameters.environment
+        - fromFieldPath: spec.parameters.serviceAccount.accountId
+        strategy: string
+        string:
+          fmt: "%s-%s"
+      toFieldPath: metadata.name
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.serviceAccount.displayName
+      toFieldPath: spec.forProvider.displayName
+    - type: ToCompositeFieldPath
+      fromFieldPath: status.atProvider.email
+      toFieldPath: status.serviceAccountEmail
+  
+  # IAM Member for BigQuery Dataset Access
+  - name: bigquery-iam-member
+    base:
+      apiVersion: bigquery.gcp.upbound.io/v1beta1
+      kind: DatasetIAMMember
+      spec:
+        forProvider:
+          role: "roles/bigquery.dataEditor"
+    patches:
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.projectId
+      toFieldPath: spec.forProvider.project
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.bigquery.datasetId
+      toFieldPath: spec.forProvider.datasetId
+    - type: CombineFromComposite
+      combine:
+        variables:
+        - fromFieldPath: spec.parameters.environment
+        - fromFieldPath: spec.parameters.serviceAccount.accountId
+        - fromFieldPath: spec.parameters.projectId
+        strategy: string
+        string:
+          fmt: "serviceAccount:%s-%s@%s.iam.gserviceaccount.com"
+      toFieldPath: spec.forProvider.member
+  
+  # IAM Member for Cloud Tasks Queue
+  - name: tasks-iam-member
+    base:
+      apiVersion: cloudplatform.gcp.upbound.io/v1beta1
+      kind: ProjectIAMMember
+      spec:
+        forProvider:
+          role: "roles/cloudtasks.enqueuer"
+    patches:
+    - type: FromCompositeFieldPath
+      fromFieldPath: spec.parameters.projectId
+      toFieldPath: spec.forProvider.project
+    - type: CombineFromComposite
+      combine:
+        variables:
+        - fromFieldPath: spec.parameters.environment
+        - fromFieldPath: spec.parameters.serviceAccount.accountId
+        - fromFieldPath: spec.parameters.projectId
+        strategy: string
+        string:
+          fmt: "serviceAccount:%s-%s@%s.iam.gserviceaccount.com"
+      toFieldPath: spec.forProvider.member
+
+
+# claim example:
+# apiVersion: platform.example.com/v1alpha1
+# kind: DataPlatform
+# metadata:
+#   name: my-data-platform
+#   namespace: default
+# spec:
+#   parameters:
+#     projectId: "my-gcp-project"
+#     region: "us-central1"
+#     environment: "dev"
+#     bigquery:
+#       datasetId: "analytics_dataset"
+#       location: "US"
+#       defaultTableExpiration: 7200000
+#       description: "Analytics data platform dataset"
+#     cloudTasks:
+#       queueName: "processing-queue"
+#       maxDispatchesPerSecond: 50
+#       maxConcurrentDispatches: 500
+#       maxRetryAttempts: 5
+#     serviceAccount:
+#       accountId: "data-processor"
+#       displayName: "Data Processing Service Account"
+#       roles:
+#       - "roles/bigquery.dataEditor"
+#       - "roles/cloudtasks.enqueuer"
+#       - "roles/storage.objectViewer"
+#   writeConnectionSecretToRef:
+#     name: data-platform-connection
+#     namespace: default
